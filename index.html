@@ -229,6 +229,16 @@ button.tag:hover{border-color:var(--accent);color:var(--accent)}
 .doc h2{margin:30px 0 10px;font:650 12px/1.2 var(--font-ui);letter-spacing:.12em;text-transform:uppercase;color:var(--accent)}
 .doc h3,.doc h4{margin:22px 0 8px;font:650 16px/1.3 var(--font-ui)}
 .doc p{margin:0 0 14px}
+.doc figure.slide{margin:4px 0 18px}
+.doc figure.slide img{display:block;max-width:100%;border-radius:9px;border:1px solid var(--rule);cursor:zoom-in;background:var(--sunk)}
+.doc figure.slide figcaption{margin-top:6px;font:13px/1.45 var(--font-ui);color:var(--muted)}
+.doc figure.slide.none figcaption{padding:8px 10px;border:1px dashed var(--rule);border-radius:8px}
+.slidebar{margin:0 0 14px;padding:10px 12px;border-radius:9px;background:var(--accent-soft);font:13.5px/1.45 var(--font-ui);display:flex;gap:10px;align-items:center}
+#vbclaude-job{position:fixed;inset:0;z-index:99999;background:#fff;color:#000;overflow:auto;padding:20px;white-space:pre-wrap;font:13px/1.5 ui-monospace,Consolas,monospace}
+#vbclaude-sheet{position:fixed;inset:0;z-index:99999;background:#111;color:#fff;overflow:auto;padding:10px;display:grid;grid-template-columns:repeat(3,1fr);gap:10px;align-content:start}
+#vbclaude-sheet figure{margin:0}
+#vbclaude-sheet img{width:100%;display:block}
+#vbclaude-sheet figcaption{font:700 20px/1.3 ui-monospace,Consolas,monospace;padding:2px 4px;background:#fc0;color:#000}
 .doc ol,.doc ul{margin:0 0 14px;padding-left:24px}
 .doc li{margin:0 0 7px}
 .doc li::marker{color:var(--muted);font-family:var(--font-ui);font-size:.85em}
@@ -418,7 +428,7 @@ mark{background:var(--mark);color:inherit;border-radius:2px;padding:0 1px}
 <input type="file" id="file-in" hidden>
 <div id="probe" aria-hidden="true" style="position:fixed;left:-10000px;top:0;width:320px;height:180px;overflow:hidden"></div>
 <script>
-const BUILD = "1.1 \u00b7 ce9048";
+const BUILD = "1.2 \u00b7 4a58d9";
 const SYNC_SCRIPT = "/**\n * Video Briefs sync: keeps the shared copy of your Video Briefs library in your own Google Drive.\n *\n *   Folder : My Drive / 00_Apps / Video Briefs /\n *     index.json   the list of briefs, each with a revision number\n *     _data/       one JSON file per brief (card, brief, transcript, questions). Leave alone.\n *     Briefs/      a readable Markdown copy of every finished brief (open it anywhere: UpNote, Claude, NotebookLM)\n *     backups/     daily copies of index.json (newest 40 kept; older ones go to Drive Trash)\n *\n * One-time setup\n *   1. Run \"setup\" once (Run button). Allow access when Google asks.\n *   2. Copy the sync key from the Execution log.\n *   3. Deploy > New deployment > Web app. Execute as: Me. Who has access: Anyone.\n *   4. Paste the Web app link (ends in /exec) and the key into Video Briefs > Settings > Drive sync.\n *\n * The script answers only requests that carry your sync key. The key, and your Gemini API key if you\n * choose to keep it here for your other devices, live in this script's properties, never in the public page.\n *\n * A device sends a changed brief with the revision it was based on. If another device changed that brief\n * in the meantime, the script refuses the write and returns the current copy so the device can merge it.\n * Deleting a brief forever moves its files to Drive Trash (recoverable for 30 days), never straight to oblivion.\n */\nvar APP = 'videobriefs-sync', VERSION = 1;\nvar FOLDERS = ['00_Apps', 'Video Briefs'];\nvar INDEX = 'index.json', DATA = '_data', MD = 'Briefs', BACKUP = 'backups';\nvar KEEP_BACKUPS = 40, AUTO_BACKUP_HOURS = 20;\nvar MAX_BYTES = 3500000, MAX_MS = 20000;\n\nfunction setup() {\n  var props = PropertiesService.getScriptProperties();\n  var key = props.getProperty('SYNC_KEY');\n  if (!key) {\n    key = (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, '');\n    props.setProperty('SYNC_KEY', key);\n  }\n  var root = root_();\n  sub_(root, DATA); sub_(root, MD); sub_(root, BACKUP);\n  var idx = indexFile_(root);\n  Logger.log('Video Briefs sync is ready.');\n  Logger.log('Sync key: ' + key);\n  Logger.log('Folder: ' + root.getUrl());\n  Logger.log('Next: Deploy > New deployment > Web app (Execute as: Me, Who has access: Anyone). Paste the Web app link and this key into Video Briefs.');\n  return idx.getUrl();\n}\n\n/* Run this only if a setup link was shared by mistake. Every device then needs the new key. */\nfunction newKey() {\n  PropertiesService.getScriptProperties().deleteProperty('SYNC_KEY');\n  setup();\n}\n\nfunction doGet() {\n  return json_({ ok: true, app: APP, v: VERSION, note: 'Video Briefs sync is running. Use this link inside Video Briefs.' });\n}\n\nfunction doPost(e) {\n  var req;\n  try { req = JSON.parse(e.postData.contents); } catch (err) { return json_({ ok: false, error: 'bad_json' }); }\n  var props = PropertiesService.getScriptProperties();\n  var key = props.getProperty('SYNC_KEY');\n  if (!key || !req || typeof req.key !== 'string' || req.key !== key) return json_({ ok: false, error: 'bad_key' });\n  if (req.op === 'ping') return json_({ ok: true, app: APP, v: VERSION });\n  if (req.op === 'config') return json_(config_(req, props));\n\n  var lock = LockService.getScriptLock();\n  if (!lock.tryLock(25000)) return json_({ ok: false, error: 'busy' });\n  try {\n    if (req.op === 'sync') return json_(sync_(req));\n    if (req.op === 'info') return json_(info_());\n    return json_({ ok: false, error: 'bad_op' });\n  } catch (err) {\n    if (err && err.code) return json_({ ok: false, error: err.code });\n    return json_({ ok: false, error: 'server', detail: String((err && err.message) || err).slice(0, 300) });\n  } finally {\n    lock.releaseLock();\n  }\n}\n\n/* The Gemini key, kept here so a newly connected device can pick it up. */\nfunction config_(req, props) {\n  if (req.set && typeof req.set === 'object') {\n    if (typeof req.set.gemini === 'string') {\n      var g = req.set.gemini.trim();\n      if (g) props.setProperty('GEMINI_KEY', g.slice(0, 200)); else props.deleteProperty('GEMINI_KEY');\n    }\n    if (typeof req.set.model === 'string') props.setProperty('GEMINI_MODEL', req.set.model.slice(0, 80));\n  }\n  return { ok: true, gemini: props.getProperty('GEMINI_KEY') || '', model: props.getProperty('GEMINI_MODEL') || '' };\n}\n\n/* ---------- sync ---------- */\nfunction sync_(req) {\n  var t0 = Date.now();\n  var root = root_();\n  var idxFile = indexFile_(root);\n  var store = readIndex_(idxFile);\n  var recs = store.records;\n  var now = Date.now();\n  var device = String(req.device || '').slice(0, 60);\n  var changes = Array.isArray(req.changes) ? req.changes : [];\n  var accepted = [], conflicts = [], apply = [], done = {};\n\n  for (var i = 0; i < changes.length; i++) {\n    var ch = changes[i];\n    if (!ch || typeof ch.id !== 'string' || !ch.id || ch.id.length > 120 || !/^[A-Za-z0-9_-]+$/.test(ch.id) || done[ch.id]) continue;\n    done[ch.id] = true;\n    if (!ch.purge && (!ch.data || typeof ch.data !== 'object' || ch.data.id !== ch.id)) continue;\n    var cur = recs[ch.id];\n    var base = ch.baseRev === undefined ? null : ch.baseRev;\n    if (cur && cur.rev !== base && !(cur.purged && ch.purge)) {\n      conflicts.push({ id: ch.id, rev: cur.rev, purged: !!cur.purged, device: cur.device || '', data: cur.purged ? null : readData_(cur) });\n      continue;\n    }\n    if (!cur && ch.purge) { accepted.push({ id: ch.id, rev: null }); continue; }\n    apply.push(ch);\n  }\n\n  if (apply.length) {\n    var due = !store.lastBackupAt || now - store.lastBackupAt > AUTO_BACKUP_HOURS * 3600 * 1000;\n    if (due && Object.keys(recs).length) { backup_(idxFile, root); store.lastBackupAt = now; }\n    var dataDir = sub_(root, DATA), mdDir = sub_(root, MD);\n    for (var j = 0; j < apply.length; j++) {\n      var c = apply[j], r = recs[c.id] || {};\n      store.rev += 1;\n      if (c.purge) {\n        trash_(r.fid); trash_(r.mid);\n        recs[c.id] = { rev: store.rev, updated: now, device: device, purged: true };\n      } else {\n        var text = JSON.stringify(c.data);\n        var fid = write_(dataDir, r.fid, c.id + '.json', text, 'application/json');\n        var mid = r.mid || '';\n        if (typeof c.md === 'string') {\n          if (c.md) mid = write_(mdDir, r.mid, String(c.mdName || (c.id + '.md')).slice(0, 180), c.md, 'text/markdown');\n          else { trash_(r.mid); mid = ''; }\n        }\n        recs[c.id] = { rev: store.rev, updated: now, device: device, purged: false, fid: fid, mid: mid, size: text.length,\n          title: String(c.data.title || '').slice(0, 120), status: String(c.data.status || ''), deleted: !!c.data.deleted_at };\n      }\n      accepted.push({ id: c.id, rev: store.rev });\n    }\n    store.savedAt = new Date(now).toISOString();\n    store.savedBy = device;\n    idxFile.setContent(JSON.stringify(store));\n  }\n\n  var have = req.have && typeof req.have === 'object' ? req.have : {};\n  var skip = {};\n  accepted.forEach(function (a) { skip[a.id] = true; });\n  conflicts.forEach(function (c) { skip[c.id] = true; });\n  var updates = [], bytes = 0, more = false, unreadable = [];\n  var ids = Object.keys(recs).sort(function (a, b) { return (recs[b].updated || 0) - (recs[a].updated || 0); });\n  for (var k = 0; k < ids.length; k++) {\n    var id = ids[k], rr = recs[id];\n    if (skip[id] || have[id] === rr.rev) continue;\n    if (rr.purged && have[id] === undefined) continue;   // nothing to remove on a device that never had it\n    if (updates.length && (bytes > MAX_BYTES || Date.now() - t0 > MAX_MS)) { more = true; break; }\n    if (rr.purged) { updates.push({ id: id, rev: rr.rev, purged: true, device: rr.device || '' }); continue; }\n    var d = readData_(rr);\n    if (!d) { unreadable.push(id); continue; }\n    bytes += rr.size || 0;\n    updates.push({ id: id, rev: rr.rev, purged: false, device: rr.device || '', data: d });\n  }\n  return {\n    ok: true, accepted: accepted, conflicts: conflicts, updates: updates, more: more, unreadable: unreadable,\n    serverRev: store.rev, count: liveCount_(recs), savedAt: store.savedAt || null, savedBy: store.savedBy || '',\n    lastBackupAt: store.lastBackupAt || null,\n  };\n}\n\nfunction info_() {\n  var root = root_();\n  var store = readIndex_(indexFile_(root));\n  return { ok: true, app: APP, v: VERSION, folderUrl: root.getUrl(), briefsUrl: sub_(root, MD).getUrl(), count: liveCount_(store.records), serverRev: store.rev,\n    savedAt: store.savedAt || null, savedBy: store.savedBy || '', lastBackupAt: store.lastBackupAt || null };\n}\n\nfunction liveCount_(recs) {\n  var n = 0;\n  Object.keys(recs).forEach(function (id) { var r = recs[id]; if (!r.purged && !r.deleted) n++; });\n  return n;\n}\n\n/* ---------- files ---------- */\nfunction write_(folder, fileId, name, text, mime) {\n  if (fileId) {\n    try {\n      var f = DriveApp.getFileById(fileId);\n      if (!f.isTrashed()) { f.setContent(text); if (f.getName() !== name) f.setName(name); return fileId; }\n    } catch (err) { /* gone: make a new one */ }\n  }\n  return folder.createFile(name, text, mime).getId();\n}\nfunction readData_(r) {\n  if (!r || !r.fid) return null;\n  try { return JSON.parse(DriveApp.getFileById(r.fid).getBlob().getDataAsString()); } catch (err) { return null; }\n}\nfunction trash_(fileId) {\n  if (!fileId) return;\n  try { DriveApp.getFileById(fileId).setTrashed(true); } catch (err) { }\n}\n\n/* ---------- backups of the index ---------- */\nfunction backup_(idxFile, root) {\n  var folder = sub_(root, BACKUP);\n  var stamp = new Date().toISOString().replace(/:/g, '-').replace(/\\.\\d+Z$/, 'Z');\n  folder.createFile('index_' + stamp + '.json', idxFile.getBlob().getDataAsString(), 'application/json');\n  var files = [], it = folder.getFiles();\n  while (it.hasNext()) { var f = it.next(); if (/^index_.*\\.json$/.test(f.getName())) files.push(f); }\n  files.sort(function (a, b) { return b.getDateCreated().getTime() - a.getDateCreated().getTime(); });\n  files.slice(KEEP_BACKUPS).forEach(function (f) { f.setTrashed(true); });\n}\n\n/* ---------- storage ---------- */\nfunction emptyStore_() { return { app: APP, schema: 1, rev: 0, records: {} }; }\nfunction readIndex_(file) {\n  var raw = file.getBlob().getDataAsString();\n  if (!raw || !raw.trim()) return emptyStore_();\n  var s;\n  // Never overwrite an index that can't be read: that would orphan every brief.\n  try { s = JSON.parse(raw); } catch (err) { throw { code: 'corrupt_store' }; }\n  if (!s || typeof s !== 'object' || (s.records && typeof s.records !== 'object')) throw { code: 'corrupt_store' };\n  s.records = s.records || {};\n  s.rev = s.rev || 0;\n  s.app = APP; s.schema = 1;\n  return s;\n}\nfunction root_() {\n  var folder = DriveApp.getRootFolder();\n  FOLDERS.forEach(function (name) {\n    var it = folder.getFoldersByName(name);\n    folder = it.hasNext() ? it.next() : folder.createFolder(name);\n  });\n  return folder;\n}\nfunction sub_(parent, name) {\n  var it = parent.getFoldersByName(name);\n  return it.hasNext() ? it.next() : parent.createFolder(name);\n}\nfunction indexFile_(root) {\n  var it = root.getFilesByName(INDEX);\n  if (it.hasNext()) return it.next();\n  return root.createFile(INDEX, JSON.stringify(emptyStore_()), 'application/json');\n}\nfunction json_(o) {\n  return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);\n}\n";
 /* ============ Video Briefs logic: pure functions, no DOM (unit-tested in Node) ============ */
 const VB = (() => {
@@ -637,7 +647,7 @@ const VB = (() => {
     'Love & Partnership', 'Family & Parenting', 'Personality & Social Skills', 'Politics & Society', 'Economics & Public Policy',
     'History & Culture', 'AI & Digital Tools', 'Work & Business', 'Communication & Productivity', 'Furniture & Design',
     'Workshop Techniques', 'Courses & Inspiration', 'Home & Wellbeing', 'Money & Consumption', 'Travel & Places'];
-  const PROMPT_V = 2;
+  const PROMPT_V = 3;
 
   function watchPrompt(from, to, meta) {
     const span = to == null ? `from ${fmtTime(from)} to the end` : `from ${fmtTime(from)} to ${fmtTime(to)}`;
@@ -708,6 +718,10 @@ One to three practical takeaways. Skip this section if the video is not practica
 The prediction in a few sentences: what would make it come true or false, with the odds.
 
 Discussions and lectures wander: a point may be raised, dropped and picked up again much later, and speakers may contradict themselves or each other. Do not follow the running order. Rebuild the argument by idea: gather everything said about each point wherever it occurs, give all the times, say plainly where the speakers disagree or change position, and separate what was argued from what was only mentioned in passing.
+
+Slides: where a slide, figure, table, diagram or demonstration carries a point better than words, put a line of its own right after the paragraph it supports, in exactly this form:
+[slide M:SS] one-line caption saying what the slide shows and why it matters
+${opts.slideTimes && opts.slideTimes.length ? 'Slide images exist only at these times, so use these exact times and no others: ' + opts.slideTimes.map(fmtTime).join(', ') + '. Choose the 6 to 12 that carry the argument (fewer for a short recording); skip title, agenda and thank-you slides.' : 'Choose up to 8 moments where the speaker is plainly showing something on screen that matters. Use none for a talking-head video.'}
 
 Rules for Part 2: every claim taken from the video carries its time as [M:SS]. Quote the speaker only when the exact words matter, under 20 words. Lists of four or more items only when they are genuinely a list. If the transcript looks garbled, cut short or machine-translated, add a final "## Notes" section saying so in one line.`;
   }
@@ -890,6 +904,13 @@ Answer in plain English, as briefly as the question allows (usually under 200 wo
   Object.assign(VB, { partsText, finishReason, sseParser, classifyError, nextPacificMidnight });
 
   /* ---------- Markdown: a small, safe block + inline tokenizer (rendered with DOM nodes, never innerHTML) ---------- */
+  /* a slide marker in a brief: a line of its own, "[slide M:SS] caption" */
+  const SLIDE_RE = /^\s*\[slide\s+(\d{1,2}:\d{2}(?::\d{2})?)\]\s*(.*)$/i;
+  function slideMarks(md) {
+    const out = [], seen = new Set();
+    for (const l of String(md || '').split('\n')) { const m = SLIDE_RE.exec(l); if (!m) continue; const t = parseTime(m[1]); if (t == null || seen.has(t)) continue; seen.add(t); out.push({ t, cap: m[2].trim().slice(0, 240) }); }
+    return out.slice(0, 16);
+  }
   function mdBlocks(md) {
     const lines = String(md || '').replace(/\r\n?/g, '\n').split('\n');
     const out = [];
@@ -903,6 +924,7 @@ Answer in plain English, as briefly as the question allows (usually under 200 wo
       if (/^\s*```/.test(l)) { const buf = []; i++; while (i < lines.length && !/^\s*```/.test(lines[i])) buf.push(lines[i++]); i++; out.push({ t: 'code', text: buf.join('\n') }); continue; }
       if ((m = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(l))) { out.push({ t: 'h', level: m[1].length, text: m[2] }); i++; continue; }
       if (/^\s*([-*_])\s*\1\s*\1[\s\-*_]*$/.test(l)) { out.push({ t: 'hr' }); i++; continue; }
+      if ((m = SLIDE_RE.exec(l))) { out.push({ t: 'slide', sec: parseTime(m[1]), cap: m[2].trim() }); i++; continue; }
       if (/^\s*>/.test(l)) { const buf = []; while (i < lines.length && /^\s*>/.test(lines[i])) buf.push(lines[i++].replace(/^\s*>\s?/, '')); out.push({ t: 'quote', blocks: mdBlocks(buf.join('\n')) }); continue; }
       if (l.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
         const head = cells(l); i += 2; const rows = [];
@@ -924,7 +946,7 @@ Answer in plain English, as briefly as the question allows (usually under 200 wo
         continue;
       }
       const buf = [];
-      while (i < lines.length && lines[i].trim() && !/^(#{1,6})\s|^\s*```|^\s*>|^(\s*)([-*+]|\d+[.)])\s+/.test(lines[i])) buf.push(lines[i++].trim());
+      while (i < lines.length && lines[i].trim() && !/^(#{1,6})\s|^\s*```|^\s*>|^(\s*)([-*+]|\d+[.)])\s+/.test(lines[i]) && !SLIDE_RE.test(lines[i])) buf.push(lines[i++].trim());
       if (!buf.length) { buf.push(lines[i++].trim()); }
       out.push({ t: 'p', text: buf.join(' ') });
     }
@@ -948,7 +970,7 @@ Answer in plain English, as briefly as the question allows (usually under 200 wo
     if (last < s.length) out.push({ t: 'text', v: s.slice(last) });
     return out;
   }
-  Object.assign(VB, { mdBlocks, mdInline });
+  Object.assign(VB, { mdBlocks, mdInline, slideMarks, SLIDE_RE });
 
   /* ---------- the brief as Markdown (Drive copy, download, UpNote) ---------- */
   function linkTimes(md, rec) {
@@ -988,7 +1010,7 @@ Answer in plain English, as briefly as the question allows (usually under 200 wo
     if ((c.moments || []).length) { lines.push('**Key moments**'); for (const m of c.moments) lines.push(`- ${tl(m.t)} ${m.label}`); lines.push(''); }
     if (c.prediction) lines.push(`**Thing to watch:** ${c.prediction.text}${c.prediction.odds != null ? ` (odds ${c.prediction.odds}%)` : ''}`, '');
     if (c.better_question) lines.push('**Better question:** ' + c.better_question, '');
-    lines.push('---', '', linkTimes(rec.body || '', rec), '');
+    lines.push('---', '', linkTimes(String(rec.body || '').replace(/^\s*\[slide\s+(\d{1,2}:\d{2}(?::\d{2})?)\]\s*(.*)$/gim, (a, t, c) => `> **Slide [${t}]** ${c}`), rec), '');
     if (opts.qa !== false && (rec.qa || []).length) {
       lines.push('## Questions asked', '');
       for (const x of rec.qa) lines.push('**Q: ' + x.q + '**', '', linkTimes(x.a || '', rec), '');
@@ -1302,7 +1324,9 @@ async function setTx(id, patch, opts = {}) {
   App.txCache.set(id, cur);
   queueWrite('tx', id, cur);
   editRec(id, r => {
-    r.txh = VB.hash(JSON.stringify(cur.tx || null) + '|' + JSON.stringify(cur.fallbackTx || null));
+    const sk = cur.slides ? Object.keys(cur.slides).sort() : [];
+    r.txh = VB.hash(JSON.stringify(cur.tx || null) + '|' + JSON.stringify(cur.fallbackTx || null) + (sk.length ? '|s:' + sk.map(k => k + ':' + cur.slides[k].length).join(',') : ''));
+    r.slideN = sk.length;
     r.txn = cur.tx ? cur.tx.segments.length : 0;
     r.txSource = cur.tx ? cur.tx.source : '';
   }, opts);
@@ -1371,7 +1395,7 @@ function syncErrText(code, detail) {
 async function fullRecord(id) {
   const r = App.recs.get(id); if (!r) return null;
   const t = await getTx(id);
-  return Object.assign(VB.clone(r), { tx: t.tx || null, fallbackTx: t.fallbackTx || null });
+  return Object.assign(VB.clone(r), { tx: t.tx || null, fallbackTx: t.fallbackTx || null, slideImgs: t.slides && Object.keys(t.slides).length ? t.slides : null });
 }
 function mdFor(rec) {
   if (!rec || rec.deleted_at || rec.status !== 'ready' || !rec.body && !rec.card) return '';
@@ -1391,8 +1415,8 @@ async function reconcile(id, rev, theirs, purged, device, stats) {
     return;
   }
   if (!theirs || theirs.id !== id) return;
-  const tx = { tx: theirs.tx || null, fallbackTx: theirs.fallbackTx || null };
-  const rec = VB.clone(theirs); delete rec.tx; delete rec.fallbackTx;
+  const tx = { tx: theirs.tx || null, fallbackTx: theirs.fallbackTx || null, slides: theirs.slideImgs || null };
+  const rec = VB.clone(theirs); delete rec.tx; delete rec.fallbackTx; delete rec.slideImgs;
   if (S.purge[id] !== undefined) {   // deleted forever here, changed elsewhere: keep their version
     delete S.purge[id];
     App.recs.set(id, rec); App.txCache.set(id, tx); queueWrite('recs', id, rec); queueWrite('tx', id, tx);
@@ -2452,6 +2476,17 @@ function renderMd(md, r, o = {}) {
     if (b.t === 'h') parent.append(inline(VB.mdInline(b.text), h(b.level <= 2 ? 'h2' : b.level === 3 ? 'h3' : 'h4')));
     else if (b.t === 'p') parent.append(inline(VB.mdInline(b.text), h('p')));
     else if (b.t === 'hr') parent.append(h('hr'));
+    else if (b.t === 'slide') {
+      const cap = h('figcaption', {}, r ? tsEl(r, b.sec) : VB.fmtTime(b.sec), ' ', b.cap);
+      const fig = h('figure', { class: 'slide none' }, cap);
+      parent.append(fig);
+      if (r && !o.links) getTx(r.id).then(t => {
+        const src = t.slides && t.slides[String(b.sec)];
+        if (!src) return;
+        const img = h('img', { src, alt: b.cap || 'Slide', loading: 'lazy', title: 'Click to enlarge', onclick: () => modal({ title: VB.fmtTime(b.sec) + (b.cap ? ' · ' + b.cap : ''), wide: true, body: h('img', { src, alt: b.cap || 'Slide', style: { width: '100%', display: 'block', borderRadius: '8px' } }) }) });
+        fig.classList.remove('none'); fig.prepend(img);
+      });
+    }
     else if (b.t === 'code') parent.append(h('pre', { text: b.text }));
     else if (b.t === 'quote') { const q = h('blockquote'); for (const x of b.blocks) block(x, q); parent.append(q); }
     else if (b.t === 'list') {
@@ -2508,6 +2543,8 @@ function cardView(r, c, partial) {
 }
 function briefView(r) {
   const out = [cardView(r, r.card)];
+  const marks = VB.slideMarks(r.body);
+  if (marks.length && (r.slideN || 0) < marks.length && r.kind === 'youtube') out.push(h('div', { class: 'slidebar' }, h('span', {}, h('b', { text: `${marks.length - (r.slideN || 0)} slide picture${marks.length - (r.slideN || 0) === 1 ? '' : 's'} to add. ` }), 'Open the video on YouTube and click Brief it; it collects them in a few seconds.'), h('button', { class: 'btn sm', onclick: () => window.open(r.url, '_blank', 'noopener') }, 'Open on YouTube')));
   const doc = h('article', { class: 'doc' }); doc.append(renderMd(r.body || '', r)); out.push(doc);
   const m = r.made || {};
   out.push(h('footer', { class: 'foot' },
@@ -2530,7 +2567,7 @@ function workView(r, L) {
     const isRec = r.kind === 'file';
     return [h('div', { class: 'work', style: { margin: '10px 0 0', padding: 0 } },
       h('div', { class: 'kicker', text: 'Waiting for Claude' }),
-      h('p', { class: 'mtext', text: isRec ? 'Claude can read a transcript and look at slides, but it cannot listen. Run Video Briefs Helper on this recording, then drop its transcript.vtt here.' : 'Claude writes this brief. In a Claude chat on this PC, say “make my briefs”. Keep this tab open in Brave while it works.' }),
+      h('p', { class: 'mtext', text: isRec ? 'Claude can read a transcript and look at slides, but it cannot listen. Run Video Briefs Helper on this recording, then drop its .vbrief file here.' : 'Claude writes this brief. In a Claude chat on this PC, say “make my briefs”. Keep this tab open in Brave while it works.' }),
       h('ol', { class: 'steps' },
         h('li', { class: r.cap || r.txn ? 'done' : '' }, h('span', { class: 'ic' }, r.cap || r.txn ? h('span', { icon: 'check' }) : null), h('span', { text: r.kind === 'youtube' ? (r.cap ? 'YouTube’s captions are saved' : 'Captions: Claude fetches them from YouTube') : 'Transcript' })),
         h('li', {}, h('span', { class: 'ic' }), h('span', { text: 'Claude writes the brief' }))),
@@ -2831,6 +2868,7 @@ async function addFiles(files) {
   for (const f of files) {
     if (TEXT_RE.test(f.name) || /^text\//.test(f.type)) await addTranscriptFile(f);
     else if (MEDIA_RE.test(f.name) || /^(video|audio)\//.test(f.type)) await addRecording(f);
+    else if (/\.vbrief$/i.test(f.name)) await addBundle(f);
     else if (/\.json$/i.test(f.name)) importFile(f);
     else toast(`“${f.name}” isn’t a recording or transcript Video Briefs can read.`);
   }
@@ -2850,11 +2888,75 @@ async function addTranscriptFile(f) {
   await setTx(id, { tx, fallbackTx: null }, { quiet: true });
   select(id); Engine.kick();
 }
+/* a .vbrief file from Video Briefs Helper: the transcript plus one picture per slide change, made on this PC */
+async function addBundle(f) {
+  if (f.size > 80 * 1024 * 1024) { toast('That file is too big (over 80 MB).'); return; }
+  let b; try { b = JSON.parse(await f.text()); } catch (e) { toast(`“${f.name}” could not be read.`); return; }
+  const segs = (Array.isArray(b.segments) ? b.segments : []).filter(s => Array.isArray(s) && typeof s[1] === 'string' && s[1].trim()).map(s => [Number(s[0]) >= 0 ? Math.round(Number(s[0])) : null, s[1].trim().slice(0, 4000), '']);
+  if (!segs.length) { toast(`“${f.name}” has no transcript in it.`); return; }
+  const cand = (Array.isArray(b.slides) ? b.slides : []).filter(x => x && Number(x.t) >= 0 && /^data:image\/jpeg;base64,/.test(String(x.data || ''))).slice(0, 120).map(x => ({ t: Math.round(Number(x.t)), data: x.data }));
+  const title = String(b.title || f.name.replace(/\.[^.]+$/, '')).replace(/[._]+/g, ' ').trim().slice(0, 300);
+  const prior = [...App.recs.values()].find(r => r.kind === 'text' && r.bundle && r.title === title && !r.deleted_at);
+  if (prior) { select(prior.id); toast('This recording is already here.'); return; }
+  const id = 't_' + VB.rid(10);
+  const last = segs.reduce((m, s) => s[0] != null ? Math.max(m, s[0]) : m, 0);
+  const rec = { id, kind: 'text', bundle: true, fileName: String(b.source_file || f.name).split(/[\\/]/).pop(), title, durationS: Math.round(Number(b.duration_s) || 0) || (last ? last + 15 : 0),
+    addedAt: VB.nowIso(), addedBy: App.sync.device, status: 'queued', claim: null, error: null, card: null, body: '', flags: [], tags: [], topic: '', starred: false, readAt: null, qa: [] };
+  addRec(rec);
+  await setTx(id, { tx: { source: 'file', segments: segs, screen: [], language: String(b.language || ''), at: VB.nowIso() }, fallbackTx: null, cand }, { quiet: true });
+  editRec(id, x => { x.candN = cand.length; }, { quiet: true });
+  select(id); Engine.kick();
+  toast(`Added with ${cand.length} slide picture${cand.length === 1 ? '' : 's'} for Claude to choose from.`, { ms: 7000 });
+}
+/* shrink a picture so a brief with a dozen slides stays light to sync */
+function shrinkImage(src, maxW = 960, q = 0.72) {
+  return new Promise(res => {
+    const im = new Image();
+    im.onload = () => {
+      const w = Math.min(maxW, im.naturalWidth || maxW), hh = Math.round(w * (im.naturalHeight || 1) / (im.naturalWidth || 1));
+      const c = document.createElement('canvas'); c.width = w; c.height = hh;
+      try { c.getContext('2d').drawImage(im, 0, 0, w, hh); res(c.toDataURL('image/jpeg', q)); } catch (e) { res(src); }
+    };
+    im.onerror = () => res(null);
+    im.src = src;
+  });
+}
+/* keep the pictures for the slides a brief marks: from the helper's candidates, or from frames sent by Brief it */
+async function placeSlides(id, frames) {
+  const r = App.recs.get(id); if (!r) return 0;
+  const marks = VB.slideMarks(r.body);
+  const t = await getTx(id);
+  const slides = Object.assign({}, t.slides || {});
+  const pool = (frames || t.cand || []).filter(x => x && /^data:image\/jpeg;base64,/.test(String(x.data || '')) && x.data.length < 900000);
+  let n = 0;
+  for (const m of marks) {
+    if (slides[String(m.t)] || !pool.length) continue;
+    const best = pool.reduce((a, b) => Math.abs(b.t - m.t) < Math.abs(a.t - m.t) ? b : a);
+    if (Math.abs(best.t - m.t) > (frames ? 6 : 20)) continue;
+    const small = await shrinkImage(best.data);
+    if (small) { slides[String(m.t)] = small; n++; }
+  }
+  for (const k of Object.keys(slides)) if (!marks.some(m => String(m.t) === k)) delete slides[k];
+  const patch = { slides };
+  if (!frames && r.status === 'ready') patch.cand = null;   // candidates have done their job
+  await setTx(id, patch);
+  if (!frames && r.status === 'ready') editRec(id, x => { delete x.candN; }, { quiet: true });
+  renderSoon();
+  return n;
+}
+/* the times a YouTube brief still needs pictures for */
+async function slidesWanted(videoId) {
+  const r = App.recs.get('yt_' + videoId);
+  if (!r || r.deleted_at || r.status !== 'ready') return [];
+  const t = await getTx(r.id), have = t.slides || {};
+  return VB.slideMarks(r.body).map(m => m.t).filter(x => !have[String(x)]);
+}
+
 async function addRecording(f) {
   if (claudeMode()) {
     modal({ title: 'Recordings need a transcript first',
       body: [h('p', { class: 'mtext' }, 'Claude writes your briefs now, and Claude cannot listen to a recording. Nothing was uploaded.'),
-        h('ol', { class: 'olsteps' }, h('li', { text: 'Open Video Briefs Helper on the laptop and choose this recording. It makes a transcript and slide images on this PC.' }), h('li', { text: 'Drop the transcript.vtt it makes onto Video Briefs.' }), h('li', { text: 'Say “make my briefs” in a Claude chat.' }))],
+        h('ol', { class: 'olsteps' }, h('li', { text: 'Open Video Briefs Helper on the laptop and choose this recording. It makes a transcript and slide pictures on this PC.' }), h('li', { text: 'Drop the .vbrief file it makes onto Video Briefs.' }), h('li', { text: 'Say “make my briefs” in a Claude chat.' }))],
       actions: [{ label: 'OK', primary: true, act: () => true }] });
     return;
   }
@@ -3065,7 +3167,7 @@ let b=q('ytd-video-description-transcript-section-renderer button');
 if(!b){const x=q('#description-inline-expander #expand')||q('tp-yt-paper-button#expand');if(x){x.click();await sl(500)}b=q('ytd-video-description-transcript-section-renderer button')}
 if(!b)return null;b.click();
 for(let i=0;i<48;i++){await sl(250);s=rd();if(s.length){const c=q(P+' #visibility-button button');if(c)setTimeout(()=>c.click(),300);return s}}return null};
-let ack={};addEventListener('message',e=>{if(e.origin===O&&e.data&&e.data.vb==='ack')ack[e.data.stage]=1});
+let ack={};const snap=async ts=>{const v=q('video'),mp=q('#movie_player');if(!v||(mp&&mp.classList.contains('ad-showing')))return W.postMessage({vb:'slides',url:L.href,frames:[],why:'ad'},O);const was=v.currentTime,pz=v.paused,c=document.createElement('canvas'),out=[];v.pause();for(const t of ts.slice(0,16)){v.currentTime=t;await new Promise(r=>{const f=()=>{v.removeEventListener('seeked',f);r()};v.addEventListener('seeked',f);setTimeout(f,5000)});await sl(450);const w=Math.min(960,v.videoWidth||960),hh=Math.round(w*(v.videoHeight||540)/(v.videoWidth||960));c.width=w;c.height=hh;try{c.getContext('2d').drawImage(v,0,0,w,hh);out.push({t,data:c.toDataURL('image/jpeg',.72)})}catch(e){}}v.currentTime=was;if(!pz)v.play();for(let i=0;i<20&&!ack.slides;i++){W.postMessage({vb:'slides',url:L.href,frames:out},O);await sl(500)}};let snapped=0;addEventListener('message',e=>{if(e.origin!==O||!e.data)return;if(e.data.vb==='ack')ack[e.data.stage]=1;if(e.data.vb==='want'&&!snapped&&Array.isArray(e.data.times)&&e.data.times.length){snapped=1;snap(e.data.times.map(Number).filter(x=>x>=0))}});
 const send=async(stage,t)=>{for(let i=0;i<40&&!ack[stage];i++){try{W&&W.postMessage({vb:'add',stage,url:L.href,title:T,channel:C,durationS:D,tx:t},O)}catch(e){}await sl(400)}};
 (async()=>{send('add',null);let t=null;try{t=await grab()}catch(e){}if(t&&t.length)send('tx',t)})()})()`;
   return 'javascript:' + encodeURIComponent(src.replace(/\n/g, ''));
@@ -3161,17 +3263,18 @@ function showKeys() { modal({ title: 'Keyboard shortcuts', body: keyTable() }); 
 
 /* ============ Claude's door: a Claude chat drives these through the page (Claude in Chrome) ============ */
 window.VBClaude = {
-  version: 1,
+  version: 2,
   ready() { return { owner: !!App.owner, engine: claudeMode() ? 'claude' : 'gemini', build: typeof BUILD === 'string' ? BUILD : '' }; },
   /* briefs and questions waiting for Claude */
   async queue() {
-    const out = { briefs: [], questions: [] };
+    const out = { briefs: [], questions: [], slides: [] };
     for (const r of live()) {
       if (r.status === 'queued') {
         const t = await getTx(r.id), tx = t.tx || t.fallbackTx;
-        out.briefs.push({ id: r.id, kind: r.kind, title: r.title || r.fileName || '', channel: r.channel || '', durationS: r.durationS || 0, url: r.url || '', videoId: r.videoId || '', hasTranscript: !!(tx && tx.segments && tx.segments.length), words: VB.txWords(tx) });
+        out.briefs.push({ id: r.id, kind: r.kind, title: r.title || r.fileName || '', channel: r.channel || '', durationS: r.durationS || 0, url: r.url || '', videoId: r.videoId || '', hasTranscript: !!(tx && tx.segments && tx.segments.length), words: VB.txWords(tx), slideCandidates: (t.cand || []).length });
       }
       for (const x of r.qa || []) if (x.pending && !x.a) out.questions.push({ id: r.id, qaId: x.id, title: r.title || '', q: x.q });
+      if (r.kind === 'youtube' && r.status === 'ready') { const n = VB.slideMarks(r.body).length; if (n > (r.slideN || 0)) out.slides.push({ id: r.id, videoId: r.videoId, title: r.title || '', missing: n - (r.slideN || 0) }); }
     }
     return out;
   },
@@ -3188,8 +3291,29 @@ window.VBClaude = {
     const t = await getTx(id), tx = t.tx || t.fallbackTx;
     if (!tx || !tx.segments || !tx.segments.length) return null;
     const meta = { title: r.title || r.fileName, channel: r.channel, durationS: r.durationS, url: r.url };
-    return { system: VB.WRITE_SYSTEM, prompt: VB.writePrompt(meta, VB.transcriptText(tx), { source: tx.source === 'youtube' ? 'youtube' : (tx.source === 'file' || tx.source === 'pasted') ? 'file' : 'video', words: VB.txWords(tx) }) };
+    return { system: VB.WRITE_SYSTEM, prompt: VB.writePrompt(meta, VB.transcriptText(tx), { source: tx.source === 'youtube' ? 'youtube' : (tx.source === 'file' || tx.source === 'pasted') ? 'file' : 'video', words: VB.txWords(tx), slideTimes: (t.cand || []).map(x => x.t) }) };
   },
+  /* put a job on the page as plain text, to be read with the browser's page-text tool (long text cannot come back through a script) */
+  async show(id, qaId) {
+    let text;
+    if (id === 'bookmark') text = decodeURIComponent(bookmarkletCode(location.origin + location.pathname).replace(/^javascript:/, ''));
+    else if (qaId) { const r = App.recs.get(id), x = r && (r.qa || []).find(y => y.id === qaId); if (!x) return { ok: false, why: 'no such question' }; const t = await getTx(id); text = VB.WRITE_SYSTEM + '\n\n' + VB.askPrompt({ title: r.title, channel: r.channel }, r.card, VB.transcriptText(t.tx || t.fallbackTx), (r.qa || []).filter(y => y.a), x.q); }
+    else { const j = await this._job(id); if (!j) return { ok: false, why: 'no transcript yet' }; text = j.system + '\n\n' + j.prompt; }
+    this.hide();
+    document.body.appendChild(h('article', { id: 'vbclaude-job', text }));
+    return { ok: true, chars: text.length };
+  },
+  hide() { for (const k of ['vbclaude-job', 'vbclaude-sheet']) { const el = document.getElementById(k); if (el) el.remove(); } return { ok: true }; },
+  /* a contact sheet of the helper's slide pictures, nine to a page, each labelled with its time, for Claude to look at */
+  async showSlides(id, page = 0, per = 9) {
+    const t = await getTx(id), cand = t.cand || [];
+    this.hide();
+    if (!cand.length) return { ok: false, why: 'no slide pictures' };
+    const part = cand.slice(page * per, page * per + per);
+    document.body.appendChild(h('div', { id: 'vbclaude-sheet' }, part.map(x => h('figure', {}, h('figcaption', { text: VB.fmtTime(x.t) }), h('img', { src: x.data, alt: '' })))));
+    return { ok: true, page, pages: Math.ceil(cand.length / per), count: cand.length, times: part.map(x => VB.fmtTime(x.t)) };
+  },
+  async slidesWanted(id) { const r = App.recs.get(id); return r && r.videoId ? (await slidesWanted(r.videoId)).map(VB.fmtTime) : []; },
   /* the writing instructions and transcript for one brief, in slices Claude can read */
   async job(id, from = 0, len = 30000) {
     const j = await this._job(id); if (!j) return { ok: false, why: 'no transcript yet' };
@@ -3214,8 +3338,9 @@ window.VBClaude = {
       x.tags = chk.card.tags.length ? chk.card.tags : (x.tags || []);
     }, { syncMs: 400 });
     logEvent('brief', `Claude wrote "${App.recs.get(id).title}".`);
+    const placed = await placeSlides(id);
     renderSoon();
-    return { ok: true, title: App.recs.get(id).title, flags: chk.flags, words: chk.words };
+    return { ok: true, title: App.recs.get(id).title, flags: chk.flags, words: chk.words, slidesMarked: VB.slideMarks(chk.body).length, slidesPlaced: placed };
   },
   /* what Claude needs to answer one waiting question */
   async question(id, qaId, from = 0, len = 30000) {
@@ -3261,14 +3386,41 @@ function cleanBookmarkTx(raw) {
   if (!segs.length) return null;
   return { source: 'youtube', segments: VB.groupSegments(segs).map(s => [Math.round(s.t), s.text, '']), screen: [], language: '', at: VB.nowIso() };
 }
+let lastBookmark = null;   // the YouTube page that last spoke to this tab, so slide requests can go back to it
+let collecting = false;
+function wantSlides(videoId, times) {
+  if (!lastBookmark || lastBookmark.videoId !== videoId || !times.length) return;
+  collecting = true; clearTimeout(relayTimer);
+  if (!App.owner) showElsewhere('Collecting the slide pictures from YouTube… keep both tabs open for a few seconds.');
+  try { lastBookmark.source.postMessage({ vb: 'want', times }, lastBookmark.origin); } catch (err) { }
+}
+async function takeSlides(pl) {
+  const id = 'yt_' + pl.videoId;
+  const n = await placeSlides(id, pl.frames);
+  if (n) { toast(`Added ${n} slide picture${n === 1 ? '' : 's'}.`); logEvent('brief', `Added ${n} slide pictures to "${(App.recs.get(id) || {}).title || id}".`); }
+  else if (pl.why === 'ad') toast('An advert was playing, so no slides were collected. Click Brief it again once the video itself is showing.', { ms: 9000 });
+}
 function onBookmarkMessage(e) {
   if (!/^https:\/\/(www|m)\.youtube\.com$/.test(e.origin)) return;
   const d = e.data;
+  if (d && d.vb === 'slides' && typeof d.url === 'string') {
+    try { e.source.postMessage({ vb: 'ack', stage: 'slides' }, e.origin); } catch (err) { }
+    const ps = VB.parseYouTube(d.url); if (!ps) return;
+    const ks = ps.videoId + '|slides';
+    if (seenAdds.has(ks) && Date.now() - seenAdds.get(ks) < 60000) return;
+    seenAdds.set(ks, Date.now());
+    const frames = (Array.isArray(d.frames) ? d.frames : []).slice(0, 16).filter(x => x && Number(x.t) >= 0 && typeof x.data === 'string' && /^data:image\/jpeg;base64,/.test(x.data) && x.data.length < 900000).map(x => ({ t: Math.round(Number(x.t)), data: x.data }));
+    const pl = { videoId: ps.videoId, frames, why: String(d.why || '') };
+    if (App.owner) takeSlides(pl);
+    else if (bc) { bc.postMessage({ t: 'slides', from: App.tabId, payload: pl }); showElsewhere('Slide pictures sent to Video Briefs in your other tab. You can close this tab.', 'Close this tab', () => window.close()); clearTimeout(relayTimer); relayTimer = setTimeout(() => { try { window.close(); } catch (err) { } }, 1500); }
+    return;
+  }
   if (!d || d.vb !== 'add' || typeof d.url !== 'string') return;
   const stage = d.stage === 'tx' ? 'tx' : 'add';
   try { e.source.postMessage({ vb: 'ack', stage }, e.origin); } catch (err) { }
   const p = VB.parseYouTube(d.url);
   if (!p) return;
+  lastBookmark = { source: e.source, origin: e.origin, videoId: p.videoId };
   const k = p.videoId + '|' + stage;
   if (seenAdds.has(k) && Date.now() - seenAdds.get(k) < 60000) return;
   seenAdds.set(k, Date.now());
@@ -3277,6 +3429,11 @@ function onBookmarkMessage(e) {
   else if (bc) { bc.postMessage({ t: 'add', from: App.tabId, payload }); relayed(stage); }
 }
 function takeBookmark(pl) {
+  if (pl.stage === 'add') slidesWanted(pl.videoId).then(times => {   // a brief that marks slides it has no pictures for yet
+    if (!times.length) return;
+    wantSlides(pl.videoId, times);
+    if (bc) bc.postMessage({ t: 'want', from: App.tabId, videoId: pl.videoId, times });
+  });
   const extra = { title: pl.title, channel: pl.channel, durationS: pl.durationS, tx: pl.tx };
   if (pl.stage === 'tx') { if (pl.tx) addYouTube({ videoId: pl.videoId }, Object.assign(extra, { quiet: true, noSelect: true })); return; }
   addYouTube({ videoId: pl.videoId }, extra);
@@ -3284,9 +3441,10 @@ function takeBookmark(pl) {
 }
 let relayTimer = 0;
 function relayed(stage) {
+  if (collecting) return;   // this tab is waiting for slide pictures; it closes when they arrive
   showElsewhere(stage === 'tx' ? 'Sent to Video Briefs in your other tab, with YouTube’s transcript. You can close this tab.' : 'Sent to Video Briefs in your other tab. Fetching YouTube’s transcript too…', 'Close this tab', () => window.close());
   clearTimeout(relayTimer);
-  relayTimer = setTimeout(() => { try { window.close(); } catch (e) { } }, stage === 'tx' ? 1500 : 16000);
+  relayTimer = setTimeout(() => { try { window.close(); } catch (e) { } }, stage === 'tx' ? 4000 : 16000);
 }
 
 async function boot() {
@@ -3303,6 +3461,8 @@ async function boot() {
       showElsewhere('Video Briefs is now open in another tab or window.', 'Use it here instead', () => location.reload());
     }
     if (d.t === 'add' && App.owner && d.payload) takeBookmark(d.payload);
+    if (d.t === 'slides' && App.owner && d.payload) takeSlides(d.payload);
+    if (d.t === 'want' && !App.owner && d.videoId) wantSlides(d.videoId, d.times || []);
   };
   if (!await holdLock(false)) {
     if (/^#brief-it/.test(location.hash)) { showElsewhere('Sending this video to your open Video Briefs tab…'); return; }
