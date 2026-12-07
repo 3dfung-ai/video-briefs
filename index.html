@@ -418,7 +418,7 @@ mark{background:var(--mark);color:inherit;border-radius:2px;padding:0 1px}
 <input type="file" id="file-in" hidden>
 <div id="probe" aria-hidden="true" style="position:fixed;left:-10000px;top:0;width:320px;height:180px;overflow:hidden"></div>
 <script>
-const BUILD = "1.0 \u00b7 c5f6c5";
+const BUILD = "1.1 \u00b7 ce9048";
 const SYNC_SCRIPT = "/**\n * Video Briefs sync: keeps the shared copy of your Video Briefs library in your own Google Drive.\n *\n *   Folder : My Drive / 00_Apps / Video Briefs /\n *     index.json   the list of briefs, each with a revision number\n *     _data/       one JSON file per brief (card, brief, transcript, questions). Leave alone.\n *     Briefs/      a readable Markdown copy of every finished brief (open it anywhere: UpNote, Claude, NotebookLM)\n *     backups/     daily copies of index.json (newest 40 kept; older ones go to Drive Trash)\n *\n * One-time setup\n *   1. Run \"setup\" once (Run button). Allow access when Google asks.\n *   2. Copy the sync key from the Execution log.\n *   3. Deploy > New deployment > Web app. Execute as: Me. Who has access: Anyone.\n *   4. Paste the Web app link (ends in /exec) and the key into Video Briefs > Settings > Drive sync.\n *\n * The script answers only requests that carry your sync key. The key, and your Gemini API key if you\n * choose to keep it here for your other devices, live in this script's properties, never in the public page.\n *\n * A device sends a changed brief with the revision it was based on. If another device changed that brief\n * in the meantime, the script refuses the write and returns the current copy so the device can merge it.\n * Deleting a brief forever moves its files to Drive Trash (recoverable for 30 days), never straight to oblivion.\n */\nvar APP = 'videobriefs-sync', VERSION = 1;\nvar FOLDERS = ['00_Apps', 'Video Briefs'];\nvar INDEX = 'index.json', DATA = '_data', MD = 'Briefs', BACKUP = 'backups';\nvar KEEP_BACKUPS = 40, AUTO_BACKUP_HOURS = 20;\nvar MAX_BYTES = 3500000, MAX_MS = 20000;\n\nfunction setup() {\n  var props = PropertiesService.getScriptProperties();\n  var key = props.getProperty('SYNC_KEY');\n  if (!key) {\n    key = (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, '');\n    props.setProperty('SYNC_KEY', key);\n  }\n  var root = root_();\n  sub_(root, DATA); sub_(root, MD); sub_(root, BACKUP);\n  var idx = indexFile_(root);\n  Logger.log('Video Briefs sync is ready.');\n  Logger.log('Sync key: ' + key);\n  Logger.log('Folder: ' + root.getUrl());\n  Logger.log('Next: Deploy > New deployment > Web app (Execute as: Me, Who has access: Anyone). Paste the Web app link and this key into Video Briefs.');\n  return idx.getUrl();\n}\n\n/* Run this only if a setup link was shared by mistake. Every device then needs the new key. */\nfunction newKey() {\n  PropertiesService.getScriptProperties().deleteProperty('SYNC_KEY');\n  setup();\n}\n\nfunction doGet() {\n  return json_({ ok: true, app: APP, v: VERSION, note: 'Video Briefs sync is running. Use this link inside Video Briefs.' });\n}\n\nfunction doPost(e) {\n  var req;\n  try { req = JSON.parse(e.postData.contents); } catch (err) { return json_({ ok: false, error: 'bad_json' }); }\n  var props = PropertiesService.getScriptProperties();\n  var key = props.getProperty('SYNC_KEY');\n  if (!key || !req || typeof req.key !== 'string' || req.key !== key) return json_({ ok: false, error: 'bad_key' });\n  if (req.op === 'ping') return json_({ ok: true, app: APP, v: VERSION });\n  if (req.op === 'config') return json_(config_(req, props));\n\n  var lock = LockService.getScriptLock();\n  if (!lock.tryLock(25000)) return json_({ ok: false, error: 'busy' });\n  try {\n    if (req.op === 'sync') return json_(sync_(req));\n    if (req.op === 'info') return json_(info_());\n    return json_({ ok: false, error: 'bad_op' });\n  } catch (err) {\n    if (err && err.code) return json_({ ok: false, error: err.code });\n    return json_({ ok: false, error: 'server', detail: String((err && err.message) || err).slice(0, 300) });\n  } finally {\n    lock.releaseLock();\n  }\n}\n\n/* The Gemini key, kept here so a newly connected device can pick it up. */\nfunction config_(req, props) {\n  if (req.set && typeof req.set === 'object') {\n    if (typeof req.set.gemini === 'string') {\n      var g = req.set.gemini.trim();\n      if (g) props.setProperty('GEMINI_KEY', g.slice(0, 200)); else props.deleteProperty('GEMINI_KEY');\n    }\n    if (typeof req.set.model === 'string') props.setProperty('GEMINI_MODEL', req.set.model.slice(0, 80));\n  }\n  return { ok: true, gemini: props.getProperty('GEMINI_KEY') || '', model: props.getProperty('GEMINI_MODEL') || '' };\n}\n\n/* ---------- sync ---------- */\nfunction sync_(req) {\n  var t0 = Date.now();\n  var root = root_();\n  var idxFile = indexFile_(root);\n  var store = readIndex_(idxFile);\n  var recs = store.records;\n  var now = Date.now();\n  var device = String(req.device || '').slice(0, 60);\n  var changes = Array.isArray(req.changes) ? req.changes : [];\n  var accepted = [], conflicts = [], apply = [], done = {};\n\n  for (var i = 0; i < changes.length; i++) {\n    var ch = changes[i];\n    if (!ch || typeof ch.id !== 'string' || !ch.id || ch.id.length > 120 || !/^[A-Za-z0-9_-]+$/.test(ch.id) || done[ch.id]) continue;\n    done[ch.id] = true;\n    if (!ch.purge && (!ch.data || typeof ch.data !== 'object' || ch.data.id !== ch.id)) continue;\n    var cur = recs[ch.id];\n    var base = ch.baseRev === undefined ? null : ch.baseRev;\n    if (cur && cur.rev !== base && !(cur.purged && ch.purge)) {\n      conflicts.push({ id: ch.id, rev: cur.rev, purged: !!cur.purged, device: cur.device || '', data: cur.purged ? null : readData_(cur) });\n      continue;\n    }\n    if (!cur && ch.purge) { accepted.push({ id: ch.id, rev: null }); continue; }\n    apply.push(ch);\n  }\n\n  if (apply.length) {\n    var due = !store.lastBackupAt || now - store.lastBackupAt > AUTO_BACKUP_HOURS * 3600 * 1000;\n    if (due && Object.keys(recs).length) { backup_(idxFile, root); store.lastBackupAt = now; }\n    var dataDir = sub_(root, DATA), mdDir = sub_(root, MD);\n    for (var j = 0; j < apply.length; j++) {\n      var c = apply[j], r = recs[c.id] || {};\n      store.rev += 1;\n      if (c.purge) {\n        trash_(r.fid); trash_(r.mid);\n        recs[c.id] = { rev: store.rev, updated: now, device: device, purged: true };\n      } else {\n        var text = JSON.stringify(c.data);\n        var fid = write_(dataDir, r.fid, c.id + '.json', text, 'application/json');\n        var mid = r.mid || '';\n        if (typeof c.md === 'string') {\n          if (c.md) mid = write_(mdDir, r.mid, String(c.mdName || (c.id + '.md')).slice(0, 180), c.md, 'text/markdown');\n          else { trash_(r.mid); mid = ''; }\n        }\n        recs[c.id] = { rev: store.rev, updated: now, device: device, purged: false, fid: fid, mid: mid, size: text.length,\n          title: String(c.data.title || '').slice(0, 120), status: String(c.data.status || ''), deleted: !!c.data.deleted_at };\n      }\n      accepted.push({ id: c.id, rev: store.rev });\n    }\n    store.savedAt = new Date(now).toISOString();\n    store.savedBy = device;\n    idxFile.setContent(JSON.stringify(store));\n  }\n\n  var have = req.have && typeof req.have === 'object' ? req.have : {};\n  var skip = {};\n  accepted.forEach(function (a) { skip[a.id] = true; });\n  conflicts.forEach(function (c) { skip[c.id] = true; });\n  var updates = [], bytes = 0, more = false, unreadable = [];\n  var ids = Object.keys(recs).sort(function (a, b) { return (recs[b].updated || 0) - (recs[a].updated || 0); });\n  for (var k = 0; k < ids.length; k++) {\n    var id = ids[k], rr = recs[id];\n    if (skip[id] || have[id] === rr.rev) continue;\n    if (rr.purged && have[id] === undefined) continue;   // nothing to remove on a device that never had it\n    if (updates.length && (bytes > MAX_BYTES || Date.now() - t0 > MAX_MS)) { more = true; break; }\n    if (rr.purged) { updates.push({ id: id, rev: rr.rev, purged: true, device: rr.device || '' }); continue; }\n    var d = readData_(rr);\n    if (!d) { unreadable.push(id); continue; }\n    bytes += rr.size || 0;\n    updates.push({ id: id, rev: rr.rev, purged: false, device: rr.device || '', data: d });\n  }\n  return {\n    ok: true, accepted: accepted, conflicts: conflicts, updates: updates, more: more, unreadable: unreadable,\n    serverRev: store.rev, count: liveCount_(recs), savedAt: store.savedAt || null, savedBy: store.savedBy || '',\n    lastBackupAt: store.lastBackupAt || null,\n  };\n}\n\nfunction info_() {\n  var root = root_();\n  var store = readIndex_(indexFile_(root));\n  return { ok: true, app: APP, v: VERSION, folderUrl: root.getUrl(), briefsUrl: sub_(root, MD).getUrl(), count: liveCount_(store.records), serverRev: store.rev,\n    savedAt: store.savedAt || null, savedBy: store.savedBy || '', lastBackupAt: store.lastBackupAt || null };\n}\n\nfunction liveCount_(recs) {\n  var n = 0;\n  Object.keys(recs).forEach(function (id) { var r = recs[id]; if (!r.purged && !r.deleted) n++; });\n  return n;\n}\n\n/* ---------- files ---------- */\nfunction write_(folder, fileId, name, text, mime) {\n  if (fileId) {\n    try {\n      var f = DriveApp.getFileById(fileId);\n      if (!f.isTrashed()) { f.setContent(text); if (f.getName() !== name) f.setName(name); return fileId; }\n    } catch (err) { /* gone: make a new one */ }\n  }\n  return folder.createFile(name, text, mime).getId();\n}\nfunction readData_(r) {\n  if (!r || !r.fid) return null;\n  try { return JSON.parse(DriveApp.getFileById(r.fid).getBlob().getDataAsString()); } catch (err) { return null; }\n}\nfunction trash_(fileId) {\n  if (!fileId) return;\n  try { DriveApp.getFileById(fileId).setTrashed(true); } catch (err) { }\n}\n\n/* ---------- backups of the index ---------- */\nfunction backup_(idxFile, root) {\n  var folder = sub_(root, BACKUP);\n  var stamp = new Date().toISOString().replace(/:/g, '-').replace(/\\.\\d+Z$/, 'Z');\n  folder.createFile('index_' + stamp + '.json', idxFile.getBlob().getDataAsString(), 'application/json');\n  var files = [], it = folder.getFiles();\n  while (it.hasNext()) { var f = it.next(); if (/^index_.*\\.json$/.test(f.getName())) files.push(f); }\n  files.sort(function (a, b) { return b.getDateCreated().getTime() - a.getDateCreated().getTime(); });\n  files.slice(KEEP_BACKUPS).forEach(function (f) { f.setTrashed(true); });\n}\n\n/* ---------- storage ---------- */\nfunction emptyStore_() { return { app: APP, schema: 1, rev: 0, records: {} }; }\nfunction readIndex_(file) {\n  var raw = file.getBlob().getDataAsString();\n  if (!raw || !raw.trim()) return emptyStore_();\n  var s;\n  // Never overwrite an index that can't be read: that would orphan every brief.\n  try { s = JSON.parse(raw); } catch (err) { throw { code: 'corrupt_store' }; }\n  if (!s || typeof s !== 'object' || (s.records && typeof s.records !== 'object')) throw { code: 'corrupt_store' };\n  s.records = s.records || {};\n  s.rev = s.rev || 0;\n  s.app = APP; s.schema = 1;\n  return s;\n}\nfunction root_() {\n  var folder = DriveApp.getRootFolder();\n  FOLDERS.forEach(function (name) {\n    var it = folder.getFoldersByName(name);\n    folder = it.hasNext() ? it.next() : folder.createFolder(name);\n  });\n  return folder;\n}\nfunction sub_(parent, name) {\n  var it = parent.getFoldersByName(name);\n  return it.hasNext() ? it.next() : parent.createFolder(name);\n}\nfunction indexFile_(root) {\n  var it = root.getFilesByName(INDEX);\n  if (it.hasNext()) return it.next();\n  return root.createFile(INDEX, JSON.stringify(emptyStore_()), 'application/json');\n}\nfunction json_(o) {\n  return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);\n}\n";
 /* ============ Video Briefs logic: pure functions, no DOM (unit-tested in Node) ============ */
 const VB = (() => {
@@ -637,7 +637,7 @@ const VB = (() => {
     'Love & Partnership', 'Family & Parenting', 'Personality & Social Skills', 'Politics & Society', 'Economics & Public Policy',
     'History & Culture', 'AI & Digital Tools', 'Work & Business', 'Communication & Productivity', 'Furniture & Design',
     'Workshop Techniques', 'Courses & Inspiration', 'Home & Wellbeing', 'Money & Consumption', 'Travel & Places'];
-  const PROMPT_V = 1;
+  const PROMPT_V = 2;
 
   function watchPrompt(from, to, meta) {
     const span = to == null ? `from ${fmtTime(from)} to the end` : `from ${fmtTime(from)} to ${fmtTime(to)}`;
@@ -706,6 +706,8 @@ The strongest alternative reading, stated fairly. End with the crux: the one fac
 One to three practical takeaways. Skip this section if the video is not practical.
 ## Thing to watch
 The prediction in a few sentences: what would make it come true or false, with the odds.
+
+Discussions and lectures wander: a point may be raised, dropped and picked up again much later, and speakers may contradict themselves or each other. Do not follow the running order. Rebuild the argument by idea: gather everything said about each point wherever it occurs, give all the times, say plainly where the speakers disagree or change position, and separate what was argued from what was only mentioned in passing.
 
 Rules for Part 2: every claim taken from the video carries its time as [M:SS]. Quote the speaker only when the exact words matter, under 20 words. Lists of four or more items only when they are genuinely a list. If the transcript looks garbled, cut short or machine-translated, add a final "## Notes" section saying so in one line.`;
   }
@@ -1199,13 +1201,15 @@ const App = {
   sel: null, tab: 'brief', filter: 'all', q: '', tag: null, libLimit: 150,
   gem: { key: '', model: DEFAULT_MODEL, share: true, usage: { day: '', req: 0, inTok: 0, outTok: 0, by: {} }, spent: {}, limits: {}, opts: { fps: true, media: true, thinking: true }, pause: null },
   sync: { url: '', key: '', device: '', base: {}, dirty: {}, purge: {}, lastSync: 0, server: null },
-  ui: { theme: 'auto', size: 'm', upnote: 'one', upnoteNotebook: 'Video Briefs', uploadOk: false, follow: true },
+  ui: { engine: 'claude', theme: 'auto', size: 'm', upnote: 'one', upnoteNotebook: 'Video Briefs', uploadOk: false, follow: true },
   log: [], live: {}, undo: null,
   owner: false, booted: false, readFailed: false, saveOK: true, tabId: Math.random().toString(36).slice(2),
 };
 const live = () => [...App.recs.values()].filter(VB.isLive);
 const trashed = () => [...App.recs.values()].filter(r => r.deleted_at).sort((a, b) => VB.ts(b.deleted_at) - VB.ts(a.deleted_at));
 const working = r => r && (r.status === 'queued' || r.status === 'working');
+/* Who writes the briefs: Claude (in a Claude chat, through window.VBClaude) or Gemini (API key in this app). */
+const claudeMode = () => App.ui.engine !== 'gemini';
 
 function logEvent(kind, msg) {
   App.log.unshift({ at: Date.now(), kind, msg });
@@ -1796,7 +1800,7 @@ const Engine = {
     }).sort((a, b) => VB.ts(a.addedAt) - VB.ts(b.addedAt))[0] || null;
   },
   async run() {
-    if (!App.owner || this.running || !App.gem.key) { renderSoon(); return; }
+    if (!App.owner || this.running || claudeMode() || !App.gem.key) { renderSoon(); return; }
     const p = App.gem.pause;
     if (p && Date.now() < p.until) {
       clearTimeout(this.pauseTimer);
@@ -2212,7 +2216,9 @@ function renderBanners() {
   const box = $('#banners'); if (!box) return;
   const out = [], p = App.gem.pause, q = live().filter(working).length;
   const ban = (cls, text, btn, fn) => h('div', { class: 'banner ' + cls }, h('span', { icon: 'alert' }), h('span', {}, text), btn ? h('button', { class: 'btn sm', onclick: fn, text: btn }) : null);
-  if (!App.gem.key) out.push(ban('info', [h('b', { text: 'Add your Gemini API key' }), ' to start making briefs. It’s free from Google AI Studio and takes a minute.'], 'Add key', () => openSettings('gemini')));
+  const cw = claudeMode() ? live().filter(r => r.status === 'queued').length + live().filter(r => (r.qa || []).some(x => x.pending && !x.a)).length : 0;
+  if (claudeMode()) { if (cw) out.push(ban('info', [h('b', { text: `${cw} waiting for Claude. ` }), 'In a Claude chat on this PC, say “make my briefs”.'], null)); }
+  else if (!App.gem.key) out.push(ban('info', [h('b', { text: 'Add your Gemini API key' }), ' to start making briefs. It’s free from Google AI Studio and takes a minute.'], 'Add key', () => openSettings('gemini')));
   else if (p && p.code === 'daily_limit' && Date.now() < p.until) out.push(ban('warn', [h('b', { text: 'Gemini’s free daily limit is used up. ' }), `${q ? plural(q, 'brief') + ' will' : 'Briefs'} carry on at ${fmtClock(p.until)} (midnight in California).`], null));
   else if (p && p.code === 'busy' && Date.now() < p.until) out.push(ban('warn', [h('b', { text: 'Gemini is busy right now ' }), `(high demand at Google). ${q ? plural(q, 'brief') + ' carry' : 'Briefs carry'} on by themselves at ${fmtClock(p.until)}.`], 'Try now', () => { App.gem.pause = null; metaSoon(); Engine.kick(); renderSoon(); }));
   else if (p && Date.now() < p.until) out.push(ban('bad', [h('b', { text: 'Gemini stopped: ' }), p.msg], 'Fix in Settings', () => openSettings('gemini')));
@@ -2275,6 +2281,7 @@ function stateLine(r) {
     return [h('div', { class: 'state' + (L && L.wait ? ' warn' : '') }, h('span', { class: 'spin' }), h('span', { text: label })), h('div', { class: 'bar' }, h('i', { style: { width: Math.round(pct * 100) + '%' } }))];
   }
   if (r.status === 'queued') {
+    if (claudeMode()) return h('div', { class: 'state wait', text: 'Waiting for Claude' });
     if (!App.gem.key) return h('div', { class: 'state wait', text: 'Waiting for your Gemini key' });
     if (App.gem.pause && Date.now() < App.gem.pause.until) return h('div', { class: 'state warn', text: App.gem.pause.code === 'daily_limit' ? 'Waiting for Gemini’s daily limit to reset' : App.gem.pause.code === 'busy' ? 'Gemini is busy; resumes at ' + fmtClock(App.gem.pause.until) : 'Paused: Gemini needs attention' });
     if (navigator.onLine === false) return h('div', { class: 'state wait', text: 'Waiting to be online' });
@@ -2519,6 +2526,18 @@ function workView(r, L) {
     const doc = h('article', { class: 'doc caret' }); doc.append(renderMd(sp.body, r)); out.push(doc);
     return out;
   }
+  if (claudeMode() && r.status === 'queued') {
+    const isRec = r.kind === 'file';
+    return [h('div', { class: 'work', style: { margin: '10px 0 0', padding: 0 } },
+      h('div', { class: 'kicker', text: 'Waiting for Claude' }),
+      h('p', { class: 'mtext', text: isRec ? 'Claude can read a transcript and look at slides, but it cannot listen. Run Video Briefs Helper on this recording, then drop its transcript.vtt here.' : 'Claude writes this brief. In a Claude chat on this PC, say “make my briefs”. Keep this tab open in Brave while it works.' }),
+      h('ol', { class: 'steps' },
+        h('li', { class: r.cap || r.txn ? 'done' : '' }, h('span', { class: 'ic' }, r.cap || r.txn ? h('span', { icon: 'check' }) : null), h('span', { text: r.kind === 'youtube' ? (r.cap ? 'YouTube’s captions are saved' : 'Captions: Claude fetches them from YouTube') : 'Transcript' })),
+        h('li', {}, h('span', { class: 'ic' }), h('span', { text: 'Claude writes the brief' }))),
+      h('div', { style: { display: 'flex', gap: '8px', marginTop: '10px' } },
+        h('button', { class: 'btn', icon: 'copy', onclick: () => copyText('make my briefs', 'Copied. Paste it into a Claude chat.') }, 'Copy “make my briefs”'),
+        h('button', { class: 'btn', icon: 'stop', onclick: () => Engine.stop(r.id) }, 'Remove from queue')))];
+  }
   const isYT = r.kind === 'youtube', isFile = r.kind === 'file';
   const stage = L.stage || (r.status === 'queued' ? 'queue' : 'start');
   const order = ['queue', 'start', 'meta', 'upload', 'watch', 'write'];
@@ -2631,6 +2650,12 @@ function renderAsk(r) {
   const go = (text) => {
     const q = String(text || ta.value).trim();
     if (!q) return;
+    if (claudeMode()) {
+      Reader.askDraft = '';
+      editRec(r.id, y => { y.qa = (y.qa || []).concat({ id: VB.rid(8), q: q.slice(0, 2000), a: '', at: VB.nowIso(), pending: true }); });
+      toast('Saved. Claude answers it next time you say “make my briefs”.', { ms: 7000 });
+      return;
+    }
     if (!App.gem.key) { openSettings('gemini'); return; }
     if (App.live['ask:' + r.id]) { toast('One question at a time.'); return; }
     Reader.askDraft = '';
@@ -2639,7 +2664,7 @@ function renderAsk(r) {
   const items = (r.qa || []).map(x => h('div', { class: 'qa' },
     h('div', { class: 'q' }, h('span', { text: x.q }), h('button', { class: 'ib', title: 'Remove this question', 'aria-label': 'Remove', icon: 'close', style: { width: '26px', height: '26px' }, onclick: () => editRec(r.id, y => { y.qa = (y.qa || []).filter(z => z.id !== x.id); y.qaDel = (y.qaDel || []).concat(x.id); }) })),
     h('div', { class: 'meta', text: `${fmtDateTime(x.at)}${x.look ? ' · looked at the video again' : ''}` }),
-    h('div', { class: 'a' }, (() => { const d = h('div', { class: 'doc' }); d.append(renderMd(x.a, r)); return d; })())));
+    h('div', { class: 'a' }, (() => { const d = h('div', { class: 'doc' }); if (x.a) d.append(renderMd(x.a, r)); else d.append(h('span', { class: 'hint', text: 'Waiting for Claude. Say “make my briefs” in a Claude chat.' })); return d; })())));
   if (L) items.push(h('div', { class: 'qa' }, h('div', { class: 'q' }, h('span', { text: L.qa.q })),
     h('div', { class: 'a' }, (() => { const d = h('div', { class: 'doc caret' }); if (L.stream) d.append(renderMd(L.stream, r)); else d.append(h('span', { class: 'hint', text: L.qa.look ? 'Gemini is looking at the video again…' : 'Thinking…' })); return d; })())));
   Reader.text.replaceChildren(
@@ -2648,7 +2673,7 @@ function renderAsk(r) {
     h('div', { class: 'askbox' }, ta,
       h('div', { class: 'askrow' },
         h('button', { class: 'btn primary', icon: 'send', disabled: !!L, onclick: () => go() }, 'Ask'),
-        canLook ? h('label', { class: 'chk', title: 'Slower, uses more of the free allowance. Use it for questions about what’s on screen.' }, look, 'Look at the video again (for what’s on screen)') : null,
+        canLook && !claudeMode() ? h('label', { class: 'chk', title: 'Slower, uses more of the free allowance. Use it for questions about what’s on screen.' }, look, 'Look at the video again (for what’s on screen)') : null,
         h('span', { class: 'hint', style: { marginLeft: 'auto' }, text: 'Enter to ask · Shift+Enter for a new line' }))));
   if (!L && document.activeElement !== ta && Reader.focusAsk) { ta.focus(); Reader.focusAsk = false; }
 }
@@ -2656,13 +2681,13 @@ function paintAsk(id) { if (App.sel === id && Reader.tab === 'ask') { const r = 
 
 /* ---------- start page ---------- */
 function startView() {
-  const hasKey = !!App.gem.key, synced = syncReady(), any = App.recs.size > 0;
+  const hasKey = claudeMode() || !!App.gem.key, synced = syncReady(), any = App.recs.size > 0;
   const ck = (done, n, title, sub, btn, fn) => h('div', { class: 'ck' + (done ? ' done' : '') }, h('span', { class: 'ic' }, done ? h('span', { icon: 'check' }) : String(n)), h('div', {}, h('b', { text: title }), h('span', { text: sub })), !done && btn ? h('button', { class: 'btn sm' + (n === 1 ? ' primary' : ''), onclick: fn }, btn) : null);
   return h('div', { class: 'start' },
     h('h1', { text: any ? 'Pick a brief on the left' : 'Paste a YouTube link to make your first brief' }),
-    h('p', { class: 'lede', text: 'Gemini watches the video and writes a brief: the claim, whether it holds up, which parts are worth your time, and a prediction to watch. Then ask it follow-up questions.' }),
+    h('p', { class: 'lede', text: claudeMode() ? 'Add a video, then say “make my briefs” in a Claude chat. Claude writes the brief: the claim, whether it holds up, which parts are worth your time, and a prediction to watch.' : 'Gemini watches the video and writes a brief: the claim, whether it holds up, which parts are worth your time, and a prediction to watch. Then ask it follow-up questions.' }),
     (!hasKey || !synced || !App.ui.bmDone) ? h('div', { class: 'check' },
-      ck(hasKey, 1, 'Add your Gemini API key', 'Free from Google AI Studio. Needed once; it can travel to your other devices through Drive sync.', 'Add key', () => openSettings('gemini')),
+      claudeMode() ? null : ck(hasKey, 1, 'Add your Gemini API key', 'Free from Google AI Studio. Needed once; it can travel to your other devices through Drive sync.', 'Add key', () => openSettings('gemini')),
       ck(synced, 2, 'Connect Drive sync (optional)', 'Keeps your briefs on the laptop, the remote PC and the iPhone, with a Markdown copy of each in Drive.', 'Connect', () => openSettings('sync')),
       ck(!!App.ui.bmDone, 3, 'Add the Brief it button to Brave', 'One click on any YouTube page sends the video here, with YouTube’s transcript as a fallback.', 'Set up', () => openSettings('brief-it'))) : null,
     h('div', { class: 'how' },
@@ -2744,7 +2769,7 @@ async function addYouTube(p, extra = {}) {
   const id = 'yt_' + p.videoId;
   const cur = App.recs.get(id);
   if (cur && !cur.deleted_at) {
-    if (extra.tx && extra.tx.segments.length) { const t = await getTx(id); if (!t.fallbackTx) await setTx(id, { fallbackTx: extra.tx }, { quiet: true }); }
+    if (extra.tx && extra.tx.segments.length) { const t = await getTx(id); if (!t.fallbackTx) { await setTx(id, { fallbackTx: extra.tx }, { quiet: true }); editRec(id, x => { x.cap = true; }, { quiet: true }); } }
     if (cur.status === 'failed' && extra.tx && cur.error && cur.error.code === 'video_closed') { Engine.retry(id); toast('Got YouTube’s transcript; making the brief from it now.'); }
     else if (!extra.quiet) toast('Already in your library, so it’s open now.');
     if (!extra.noSelect) select(id);
@@ -2754,7 +2779,7 @@ async function addYouTube(p, extra = {}) {
   const rec = { id, kind: 'youtube', videoId: p.videoId, url: VB.watchUrl(p.videoId), title: String(extra.title || '').slice(0, 300), channel: String(extra.channel || '').slice(0, 200), durationS: Math.round(extra.durationS || 0) || 0,
     addedAt: VB.nowIso(), addedBy: App.sync.device, status: 'queued', claim: null, error: null, card: null, body: '', flags: [], tags: [], topic: '', starred: false, readAt: null, qa: [] };
   addRec(rec);
-  if (extra.tx && extra.tx.segments.length) await setTx(id, { fallbackTx: extra.tx }, { quiet: true });
+  if (extra.tx && extra.tx.segments.length) { await setTx(id, { fallbackTx: extra.tx }, { quiet: true }); editRec(id, x => { x.cap = true; }, { quiet: true }); }
   logEvent('add', `Added ${rec.title || p.videoId}.`);
   if (!extra.noSelect) select(id);
   Engine.kick();
@@ -2826,6 +2851,13 @@ async function addTranscriptFile(f) {
   select(id); Engine.kick();
 }
 async function addRecording(f) {
+  if (claudeMode()) {
+    modal({ title: 'Recordings need a transcript first',
+      body: [h('p', { class: 'mtext' }, 'Claude writes your briefs now, and Claude cannot listen to a recording. Nothing was uploaded.'),
+        h('ol', { class: 'olsteps' }, h('li', { text: 'Open Video Briefs Helper on the laptop and choose this recording. It makes a transcript and slide images on this PC.' }), h('li', { text: 'Drop the transcript.vtt it makes onto Video Briefs.' }), h('li', { text: 'Say “make my briefs” in a Claude chat.' }))],
+      actions: [{ label: 'OK', primary: true, act: () => true }] });
+    return;
+  }
   if (f.size > 2 * 1024 * 1024 * 1024) { toast('Gemini’s free tier takes files up to 2 GB. Shrink or split the recording first.', { ms: 9000 }); return; }
   if (!App.ui.uploadOk) {
     const ok = await new Promise(res => {
@@ -2857,7 +2889,7 @@ async function addRecording(f) {
 }
 
 /* ============ Settings: Gemini, Drive sync, Brief it, UpNote, data, activity, display ============ */
-const SETTINGS_TABS = [['gemini', 'Gemini'], ['sync', 'Drive sync'], ['brief-it', 'Brief it'], ['upnote', 'UpNote'], ['data', 'Data'], ['activity', 'Activity'], ['display', 'Display']];
+const SETTINGS_TABS = [['gemini', 'Engine'], ['sync', 'Drive sync'], ['brief-it', 'Brief it'], ['upnote', 'UpNote'], ['data', 'Data'], ['activity', 'Activity'], ['display', 'Display']];
 let settingsTab = 'gemini';
 function openSettings(tab) {
   if (tab) settingsTab = tab;
@@ -2872,9 +2904,23 @@ function openSettings(tab) {
   modal({ title: 'Settings', wide: true, tabs, body, onclose: () => renderSoon() });
 }
 
+/* ---------- who writes the briefs ---------- */
+function engineBox(redraw) {
+  const opt = (val, title, sub) => h('label', { class: 'chk', style: { alignItems: 'flex-start', margin: '6px 0' } },
+    h('input', { type: 'radio', name: 'engine', checked: (App.ui.engine === 'gemini' ? 'gemini' : 'claude') === val, onchange: () => { App.ui.engine = val; saveUI(); Engine.kick(); renderSoon(); redraw(); } }),
+    h('span', {}, h('b', { text: title }), h('br'), h('span', { class: 'hint', text: sub })));
+  return h('div', { class: 'box' }, h('h4', { text: 'Who writes the briefs' }),
+    opt('claude', 'Claude, in a Claude chat', 'No key and no extra bill. Add videos here, then say “make my briefs” in a Claude chat on this PC.'),
+    opt('gemini', 'Gemini, with an API key', 'Automatic, one to three minutes a brief. Needs a Google AI Studio key and is billed by Google.'));
+}
+
 /* ---------- Gemini ---------- */
 const MODELS = [['gemini-3.8-flash', 'Gemini 3.8 Flash (recommended)'], ['gemini-3.7-flash', 'Gemini 3.7 Flash'], ['gemini-3.6-flash', 'Gemini 3.6 Flash'], ['gemini-3.5-flash-lite', 'Gemini 3.5 Flash-Lite (fastest, briefer)']];
 function paneGemini(redraw) {
+  if (claudeMode()) return h('div', {}, engineBox(redraw), h('p', { class: 'hint', text: 'Gemini is switched off on this device. No key is used and nothing is sent to Google. Your saved key and settings are kept in case you switch back.' }));
+  return h('div', {}, engineBox(redraw), paneGeminiKey(redraw));
+}
+function paneGeminiKey(redraw) {
   const G = App.gem, u = G.usage.day === pacificDay() ? G.usage : { req: 0, inTok: 0, outTok: 0, by: {} };
   const sp = spentModels(), lim = G.limits || {};
   const perModel = [...new Set([...Object.keys(u.by || {}), ...Object.keys(sp)])].map(m =>
@@ -3112,6 +3158,82 @@ function paneDisplay(redraw) {
 }
 function keyTable() { return h('table', { class: 'tbl' }, KEYS.map(([k, v]) => h('tr', {}, h('td', {}, h('kbd', { text: k })), h('td', { text: v })))); }
 function showKeys() { modal({ title: 'Keyboard shortcuts', body: keyTable() }); }
+
+/* ============ Claude's door: a Claude chat drives these through the page (Claude in Chrome) ============ */
+window.VBClaude = {
+  version: 1,
+  ready() { return { owner: !!App.owner, engine: claudeMode() ? 'claude' : 'gemini', build: typeof BUILD === 'string' ? BUILD : '' }; },
+  /* briefs and questions waiting for Claude */
+  async queue() {
+    const out = { briefs: [], questions: [] };
+    for (const r of live()) {
+      if (r.status === 'queued') {
+        const t = await getTx(r.id), tx = t.tx || t.fallbackTx;
+        out.briefs.push({ id: r.id, kind: r.kind, title: r.title || r.fileName || '', channel: r.channel || '', durationS: r.durationS || 0, url: r.url || '', videoId: r.videoId || '', hasTranscript: !!(tx && tx.segments && tx.segments.length), words: VB.txWords(tx) });
+      }
+      for (const x of r.qa || []) if (x.pending && !x.a) out.questions.push({ id: r.id, qaId: x.id, title: r.title || '', q: x.q });
+    }
+    return out;
+  },
+  /* captions Claude fetched from the YouTube page: [[seconds, text], ...] */
+  async giveCaptions(id, rows, meta) {
+    const r = App.recs.get(id); if (!r) return { ok: false, why: 'no such brief' };
+    const tx = cleanBookmarkTx(rows); if (!tx) return { ok: false, why: 'no usable captions' };
+    await setTx(id, { fallbackTx: tx }, { quiet: true });
+    editRec(id, x => { x.cap = true; if (meta) { x.title = x.title || String(meta.title || '').slice(0, 300); x.channel = x.channel || String(meta.channel || '').slice(0, 200); x.durationS = x.durationS || Math.round(meta.durationS || 0) || 0; } });
+    return { ok: true, segments: tx.segments.length };
+  },
+  async _job(id) {
+    const r = App.recs.get(id); if (!r) return null;
+    const t = await getTx(id), tx = t.tx || t.fallbackTx;
+    if (!tx || !tx.segments || !tx.segments.length) return null;
+    const meta = { title: r.title || r.fileName, channel: r.channel, durationS: r.durationS, url: r.url };
+    return { system: VB.WRITE_SYSTEM, prompt: VB.writePrompt(meta, VB.transcriptText(tx), { source: tx.source === 'youtube' ? 'youtube' : (tx.source === 'file' || tx.source === 'pasted') ? 'file' : 'video', words: VB.txWords(tx) }) };
+  },
+  /* the writing instructions and transcript for one brief, in slices Claude can read */
+  async job(id, from = 0, len = 30000) {
+    const j = await this._job(id); if (!j) return { ok: false, why: 'no transcript yet' };
+    const cp = Array.from(j.prompt);   // whole characters, so a slice never cuts an emoji in half
+    return { ok: true, system: from ? undefined : j.system, total: cp.length, from, text: cp.slice(from, from + len).join(''), more: from + len < cp.length };
+  },
+  /* the finished brief, in the same <card>…</card> + Markdown shape; may arrive in pieces */
+  _buf: {},
+  async deliver(id, text, opts = {}) {
+    const r = App.recs.get(id); if (!r) return { ok: false, why: 'no such brief' };
+    if (opts.part != null) { this._buf[id] = (opts.part === 0 ? '' : (this._buf[id] || '')) + text; if (!opts.last) return { ok: true, buffered: this._buf[id].length }; text = this._buf[id]; delete this._buf[id]; }
+    const sp = VB.splitBrief(text, true), chk = VB.checkBrief(sp.card, sp.body, r.durationS);
+    if (!sp.card && !chk.body) return { ok: false, why: 'empty brief' };
+    const t = await getTx(id);
+    if (!t.tx && t.fallbackTx) await setTx(id, { tx: t.fallbackTx }, { quiet: true });
+    const model = String(opts.model || 'Claude').slice(0, 60);
+    editRec(id, x => {
+      x.card = chk.card; x.body = chk.body; x.flags = chk.flags; x.status = 'ready'; x.claim = null; x.error = null; x.readAt = null;
+      x.made = { at: VB.nowIso(), model, v: VB.PROMPT_V, secs: 0, inTok: 0, outTok: 0, words: chk.words };
+      if (!x.title) x.title = chk.card.title || x.fileName || 'Untitled video';
+      x.topic = chk.card.topic || x.topic || '';
+      x.tags = chk.card.tags.length ? chk.card.tags : (x.tags || []);
+    }, { syncMs: 400 });
+    logEvent('brief', `Claude wrote "${App.recs.get(id).title}".`);
+    renderSoon();
+    return { ok: true, title: App.recs.get(id).title, flags: chk.flags, words: chk.words };
+  },
+  /* what Claude needs to answer one waiting question */
+  async question(id, qaId, from = 0, len = 30000) {
+    const r = App.recs.get(id); if (!r) return { ok: false, why: 'no such brief' };
+    const x = (r.qa || []).find(y => y.id === qaId); if (!x) return { ok: false, why: 'no such question' };
+    const t = await getTx(id);
+    const prompt = VB.askPrompt({ title: r.title, channel: r.channel }, r.card, VB.transcriptText(t.tx || t.fallbackTx), (r.qa || []).filter(y => y.a), x.q);
+    const cp = Array.from(prompt);
+    return { ok: true, system: from ? undefined : VB.WRITE_SYSTEM, total: cp.length, from, text: cp.slice(from, from + len).join(''), more: from + len < cp.length };
+  },
+  answer(id, qaId, text, model) {
+    const r = App.recs.get(id); if (!r) return { ok: false, why: 'no such brief' };
+    let hit = false;
+    editRec(id, y => { y.qa = (y.qa || []).map(x => { if (x.id !== qaId) return x; hit = true; const z = Object.assign({}, x, { a: String(text || '').trim(), model: String(model || 'Claude').slice(0, 60), at: VB.nowIso() }); delete z.pending; return z; }); });
+    renderSoon();
+    return { ok: hit };
+  },
+};
 
 /* ============ Boot: one tab in charge, links from the Brief it bookmark, paste, drop, keys ============ */
 let releaseLock = null, bc = null;
